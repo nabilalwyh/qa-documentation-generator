@@ -372,20 +372,20 @@ def add_image_grid(cell, items: List[Tuple[str, bytes]], image_width_cm=5.0, gap
         return
 
     # Keep the Status paragraph already written in this cell; put evidence below it.
-    for index in range(0, len(items), 2):
+    for index in range(0, len(items), 3):
         para = cell.add_paragraph()
         para.alignment = WD_ALIGN_PARAGRAPH.LEFT
         para.paragraph_format.space_before = Pt(0)
         para.paragraph_format.space_after = Cm(gap_cm)
         para.paragraph_format.line_spacing = 1.0
-        for offset, (_filename, data) in enumerate(items[index:index + 2]):
+        for offset, (_filename, data) in enumerate(items[index:index + 3]):
             try:
                 run = para.add_run()
                 run.add_picture(io.BytesIO(data), width=Cm(image_width_cm))
             except Exception:
                 para.add_run("[Evidence tidak dapat dimuat]")
-            if offset == 0 and index + 1 < len(items):
-                spacer = para.add_run("  ")
+            if offset < min(2, len(items[index:index + 3]) - 1):
+                spacer = para.add_run("   ")
                 spacer.font.size = Pt(5.67)
 
 
@@ -427,45 +427,75 @@ def _norm_header(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(value or "").strip().lower()).strip()
 
 
-def populate_word_test_script(table, cases: List[dict]):
-    """Replace Word Test Script body rows using the Excel test-case data."""
-    if len(table.rows) == 0:
-        return
+def _case_group(test_type: str) -> str:
+    value = str(test_type or "").lower()
+    if "negative" in value:
+        return "Negative Test"
+    if "positive" in value:
+        return "Positive Test"
+    return str(test_type or "Other Test")
 
-    headers = [_norm_header(cell.text) for cell in table.rows[0].cells]
-    aliases = {
-        "no": {"no", "no."},
-        "features": {"features", "feature"},
-        "test_case": {"test case", "test script", "scenario"},
-        "test_type": {"test type", "jenis test", "jenis tes"},
-        "expected_result": {"expected result", "expected"},
-        "status": {"test status", "status", "pass fail not executed"},
-        "test_date": {"tanggal test", "test date", "date"},
-        "notes": {"keterangan", "notes", "remarks"},
-    }
-    field_by_col = []
-    for header in headers:
-        match = next((field for field, names in aliases.items() if header in names), None)
-        field_by_col.append(match)
 
-    # Remove existing data rows but retain the first header row and its formatting.
-    while len(table.rows) > 1:
-        table._tbl.remove(table.rows[-1]._tr)
+def populate_word_test_script(doc: Document, old_table, cases: List[dict]):
+    """Rebuild the Word Test Script table with Features and Excel Test Case mapping."""
+    # Keep the template's table style/properties, but use an explicit six-column layout.
+    old_tbl = old_table._tbl
+    style = old_table.style
+    tbl_pr = deepcopy(old_tbl.tblPr) if old_tbl.tblPr is not None else None
+    widths = [Cm(1.0), Cm(2.6), Cm(5.2), Cm(4.0), Cm(1.8), Cm(1.8)]
+    new_table = doc.add_table(rows=1, cols=6)
+    new_table.style = style
+    if tbl_pr is not None:
+        current_pr = new_table._tbl.tblPr
+        if current_pr is not None:
+            new_table._tbl.remove(current_pr)
+        new_table._tbl.insert(0, tbl_pr)
+    new_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    new_table.autofit = False
+    headers = ["No", "Features", "Test Script", "Expected Result", "Pass / Fail / Not Executed", "Noted"]
+    for idx, (cell, label) in enumerate(zip(new_table.rows[0].cells, headers)):
+        cell.text = label
+        cell.width = widths[idx]
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+        for paragraph in cell.paragraphs:
+            for run in paragraph.runs:
+                run.bold = True
+                run.font.size = Pt(8)
 
-    for case in cases:
-        row = table.add_row()
-        for idx, cell in enumerate(row.cells):
-            field = field_by_col[idx] if idx < len(field_by_col) else None
-            value = case.get(field, "") if field else ""
-            cell.text = str(value or "")
-            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-            for paragraph in cell.paragraphs:
-                for run in paragraph.runs:
-                    run.font.size = Pt(8)
+    # Group cases so the Positive/Negative boundary is explicit in the table.
+    grouped = []
+    for group in ("Positive Test", "Negative Test"):
+        subset = [case for case in cases if _case_group(case.get("test_type")) == group]
+        if subset:
+            grouped.append((group, subset))
+    other = [case for case in cases if _case_group(case.get("test_type")) not in ("Positive Test", "Negative Test")]
+    if other:
+        grouped.append(("Other Test", other))
 
-    # Reapply header style cues and keep the table header visible across pages.
-    if table.rows:
-        set_repeat_table_header(table.rows[0])
+    for group, subset in grouped:
+        section = new_table.add_row()
+        merged = section.cells[0].merge(section.cells[-1])
+        merged.text = "Positive Case" if group == "Positive Test" else ("Negative Case" if group == "Negative Test" else group)
+        set_cell_shading(merged, "D9EAF7")
+        for run in merged.paragraphs[0].runs:
+            run.bold = True
+            run.font.size = Pt(8)
+        for case in subset:
+            row = new_table.add_row()
+            values = [case.get("id", ""), case.get("features", ""), case.get("title", ""),
+                      case.get("expected_result", ""), case.get("status", ""), case.get("notes", "")]
+            for idx, (cell, value) in enumerate(zip(row.cells, values)):
+                cell.text = str(value or "")
+                cell.width = widths[idx]
+                cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        run.font.size = Pt(8)
+
+    set_repeat_table_header(new_table.rows[0])
+    old_tbl.addprevious(new_table._tbl)
+    old_tbl.getparent().remove(old_tbl)
+    return new_table
 
 
 def generate_word(word_bytes: bytes, cases: List[dict], evidence: Dict[int, list]) -> bytes:
@@ -473,9 +503,25 @@ def generate_word(word_bytes: bytes, cases: List[dict], evidence: Dict[int, list
     clear_document_appendix(doc)
     if len(doc.tables) < 2:
         raise ValueError("Template Word harus memiliki tabel informasi dan tabel Test Script.")
-    populate_word_test_script(doc.tables[1], cases)
-    for case in cases:
-        add_case_table(doc, case, evidence.get(case['id'], []))
+    populate_word_test_script(doc, doc.tables[1], cases)
+    # Add clear Positive/Negative section dividers in the appendix as well.
+    grouped_cases = []
+    for group in ("Positive Test", "Negative Test"):
+        subset = [case for case in cases if _case_group(case.get("test_type")) == group]
+        if subset:
+            grouped_cases.append((group, subset))
+    other = [case for case in cases if _case_group(case.get("test_type")) not in ("Positive Test", "Negative Test")]
+    if other:
+        grouped_cases.append(("Other Test", other))
+    for group, subset in grouped_cases:
+        heading = doc.add_paragraph()
+        heading.paragraph_format.space_before = Pt(12)
+        heading.paragraph_format.space_after = Pt(6)
+        run = heading.add_run("POSITIVE TEST CASE" if group == "Positive Test" else ("NEGATIVE TEST CASE" if group == "Negative Test" else group.upper()))
+        run.bold = True
+        run.font.size = Pt(11)
+        for case in subset:
+            add_case_table(doc, case, evidence.get(case['id'], []))
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
@@ -499,7 +545,7 @@ def main():
             "    └── TC-003_Fitur_Lainnya/",
             language="text",
         )
-        st.info("Nama folder harus diawali ID test case, misalnya TC-001. Nomor ini dicocokkan dengan kolom No di Excel. Urutan gambar mengikuti nama file secara natural (1, 2, 10). Nama file gambar tidak akan dicetak ke Excel maupun Word.")
+        st.info("Aturan: (1) Nama folder ZIP diawali ID test case, misalnya TC-001, sesuai kolom No di Excel. (2) Urutan gambar mengikuti nama file secara natural (1, 2, 10). (3) Evidence lama pada area Capture Test diganti, bukan ditambahkan. (4) Tinggi baris Excel mengikuti gambar tertinggi pada baris tersebut. (5) Tabel Test Script Word mengambil Features, Test Case, Expected Result, Status, dan Keterangan dari Excel; kolom Test Script di Word berisi nilai kolom Test Case Excel. (6) Positive dan Negative Case dipisahkan dengan heading. (7) Appendix menampilkan judul test case, jenis test, status, lalu evidence tanpa nama file/caption; gambar individual 5 cm, 3 gambar per baris.")
 
     c1, c2 = st.columns(2)
     with c1:
@@ -571,10 +617,10 @@ def main():
     col1, col2 = st.columns(2)
     with col1:
         st.selectbox("Perilaku evidence", ["Replace existing evidence"], disabled=True)
-        st.caption("Evidence lama di area Capture Test akan diganti. Screenshot Excel berjajar horizontal dan tetap berupa objek gambar terpisah.")
+        st.caption("Evidence lama di area Capture Test akan diganti. Screenshot Excel berjajar horizontal sebagai objek terpisah. Tinggi baris Excel otomatis mengikuti gambar evidence yang paling tinggi pada baris tersebut.")
     with col2:
-        st.selectbox("Layout evidence Word", ["2 gambar per baris · gambar individual"], disabled=True)
-        st.caption("Test Script Word otomatis diisi dari Excel. Evidence tampil tepat di bawah Status tanpa label/caption/nama file. Lebar gambar 5 cm; tiap gambar objek terpisah.")
+        st.selectbox("Layout evidence Word", ["3 gambar per baris · gambar individual"], disabled=True)
+        st.caption("Tabel Test Script Word memuat kolom No, Features, Test Script (dari kolom Test Case Excel), Expected Result, Status, dan Noted. Positive dan Negative Case dipisahkan. Evidence tampil di bawah Status, 3 gambar per baris, lebar masing-masing 5 cm, tanpa label/caption/nama file.")
 
     ready = bool(excel_file and word_file and zip_file and cases and wb and evidence is not None)
     if st.button("Generate Excel + Word", type="primary", disabled=not ready, use_container_width=True):
