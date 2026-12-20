@@ -44,10 +44,14 @@ def get_test_cases(wb, sheet_name: str, header_row: int = 1) -> List[dict]:
     ws = wb[sheet_name]
     headers = {str(ws.cell(header_row, c).value or "").strip().lower(): c for c in range(1, ws.max_column + 1)}
     aliases = {
-        "no": ["no", "no."], "test_case": ["test case", "test script", "scenario"],
+        "no": ["no", "no."],
+        "features": ["features", "feature"],
+        "test_case": ["test case", "test script", "scenario"],
         "test_type": ["test type", "jenis test", "jenis tes"],
+        "expected_result": ["expected result", "expected"],
         "status": ["test status", "status", "pass / fail / not executed"],
-        "evidence": ["capture test", "capture", "evidence"],
+        "test_date": ["tanggal test", "test date", "date"],
+        "notes": ["keterangan", "notes", "remarks"],
     }
     cols = {}
     for key, names in aliases.items():
@@ -68,8 +72,12 @@ def get_test_cases(wb, sheet_name: str, header_row: int = 1) -> List[dict]:
             continue
         cases.append({
             "id": int(float(no)), "row": r, "title": str(title).strip(),
+            "features": str(ws.cell(r, cols["features"]).value or "").strip() if "features" in cols else "",
             "test_type": normalize_test_type(ws.cell(r, cols["test_type"]).value) if "test_type" in cols else "-",
+            "expected_result": str(ws.cell(r, cols["expected_result"]).value or "").strip() if "expected_result" in cols else "",
             "status": normalize_status(ws.cell(r, cols["status"]).value) if "status" in cols else "Not Executed",
+            "test_date": str(ws.cell(r, cols["test_date"]).value or "").strip() if "test_date" in cols else "",
+            "notes": str(ws.cell(r, cols["notes"]).value or "").strip() if "notes" in cols else "",
         })
     return cases
 
@@ -151,7 +159,7 @@ def _find_sheet_part(zf: zipfile.ZipFile, sheet_name: str) -> str:
     raise ValueError(f"Worksheet '{sheet_name}' tidak ditemukan di workbook.")
 
 
-def _make_picture_anchor(row: int, col: int, rel_id: str, pic_id: int, width_px: int, height_px: int, row_offset_px: int = 0):
+def _make_picture_anchor(row: int, col: int, rel_id: str, pic_id: int, width_px: int, height_px: int, col_offset_px: int = 0):
     ns = {
         "xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
         "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
@@ -160,7 +168,7 @@ def _make_picture_anchor(row: int, col: int, rel_id: str, pic_id: int, width_px:
     xdr = f"{{{ns['xdr']}}}"; a = f"{{{ns['a']}}}"; r = f"{{{ns['r']}}}"
     anchor = ET.Element(xdr + "oneCellAnchor")
     frm = ET.SubElement(anchor, xdr + "from")
-    for tag, value in (("col", col - 1), ("colOff", 0), ("row", row - 1), ("rowOff", int(row_offset_px * 9525))):
+    for tag, value in (("col", col - 1), ("colOff", int(col_offset_px * 9525)), ("row", row - 1), ("rowOff", 0)):
         ET.SubElement(frm, xdr + tag).text = str(value)
     ext = ET.SubElement(anchor, xdr + "ext")
     ext.set("cx", str(int(width_px * 9525)))
@@ -245,7 +253,10 @@ def generate_excel(excel_bytes: bytes, sheet_name: str, cases: List[dict], evide
         items = evidence.get(case["id"], [])
         if not items:
             continue
-        vertical_offset = 0
+
+        # Place each screenshot independently from left to right on the SAME row.
+        horizontal_offset = 0
+        max_height = 0
         for _filename, data in items:
             image_bytes, height = prepare_excel_evidence_image(data, image_width_px)
             media_name = f"xl/media/image{next_media}.jpg"
@@ -257,19 +268,18 @@ def generate_excel(excel_bytes: bytes, sheet_name: str, cases: List[dict], evide
             rel.set("Target", f"../media/image{next_media}.jpg")
             drawing_xml.append(_make_picture_anchor(
                 case["row"], capture_col, rel_id, pic_id,
-                image_width_px, height, vertical_offset,
+                image_width_px, height, horizontal_offset,
             ))
-            vertical_offset += height + gap_px
+            horizontal_offset += image_width_px + gap_px
+            max_height = max(max_height, height)
             next_media += 1
             next_rel += 1
             pic_id += 1
 
-        # Expand the corresponding worksheet row to fit the vertically stacked
-        # individual pictures, including the 0.2 cm gap between them.
+        # Increase row height only enough for the tallest image; screenshots remain horizontal.
         row_node = row_nodes.get(case["row"])
         if row_node is not None:
-            total_px = max(0, vertical_offset - gap_px)
-            row_node.set("ht", f"{total_px * 0.75:.2f}")
+            row_node.set("ht", f"{max_height * 0.75:.2f}")
             row_node.set("customHeight", "1")
 
     # Ensure JPEG content type is declared.
@@ -357,25 +367,11 @@ def clear_document_appendix(doc: Document):
 
 
 def add_image_grid(cell, items: List[Tuple[str, bytes]], image_width_cm=5.0, gap_cm=0.2):
-    """Insert each evidence image as an independent inline Word picture.
-
-    Two independent inline pictures are placed on each paragraph row. They are
-    not placed inside a nested table or grouped drawing, so each can be resized,
-    moved, or deleted individually in Word. Source filenames are never printed.
-    """
-    label = cell.paragraphs[0]
-    label.text = "Capture MMA:"
-    label.paragraph_format.space_after = Pt(2)
-    if label.runs:
-        label.runs[0].bold = True
-        label.runs[0].font.size = Pt(10)
-
+    """Insert independent evidence pictures; no label, filenames, or captions."""
     if not items:
-        p = cell.add_paragraph("(Belum ada evidence)")
-        p.runs[0].italic = True
-        p.runs[0].font.size = Pt(9)
         return
 
+    # Keep the Status paragraph already written in this cell; put evidence below it.
     for index in range(0, len(items), 2):
         para = cell.add_paragraph()
         para.alignment = WD_ALIGN_PARAGRAPH.LEFT
@@ -387,33 +383,36 @@ def add_image_grid(cell, items: List[Tuple[str, bytes]], image_width_cm=5.0, gap
                 run = para.add_run()
                 run.add_picture(io.BytesIO(data), width=Cm(image_width_cm))
             except Exception:
-                # Do not expose evidence filenames in the generated document.
                 para.add_run("[Evidence tidak dapat dimuat]")
             if offset == 0 and index + 1 < len(items):
-                spacer = para.add_run(" ")
-                spacer.font.size = Pt(5.67)  # approximately 0.2 cm horizontal gap
+                spacer = para.add_run("  ")
+                spacer.font.size = Pt(5.67)
 
 
 def add_case_table(doc: Document, case: dict, items: List[Tuple[str, bytes]]):
-    table = doc.add_table(rows=4, cols=2)
+    # Exactly three content rows: test case title, test type, status + evidence.
+    table = doc.add_table(rows=3, cols=1)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
-    table.columns[0].width = Inches(1.25)
-    table.columns[1].width = Inches(5.8)
-    # Merge each row to mimic the two-column merged layout in the reference SIT appendix.
-    for r in range(4):
-        table.cell(r, 0).merge(table.cell(r, 1))
+    table.columns[0].width = Inches(7.0)
+
     title_cell = table.cell(0, 0)
     title_cell.text = f"{case['id']}.  {case['title']}"
     for run in title_cell.paragraphs[0].runs:
         run.bold = True
         run.font.size = Pt(10)
-    table.cell(1, 0).text = f"Jenis Test:  {case['test_type']}"
-    table.cell(2, 0).text = f"Status:  {case['status']}"
-    for r in (1, 2):
-        for run in table.cell(r, 0).paragraphs[0].runs:
-            run.font.size = Pt(9)
-    add_image_grid(table.cell(3, 0), items)
+
+    type_cell = table.cell(1, 0)
+    type_cell.text = f"Jenis Test:  {case['test_type']}"
+    for run in type_cell.paragraphs[0].runs:
+        run.font.size = Pt(9)
+
+    evidence_cell = table.cell(2, 0)
+    evidence_cell.text = f"Status:  {case['status']}"
+    for run in evidence_cell.paragraphs[0].runs:
+        run.font.size = Pt(9)
+    add_image_grid(evidence_cell, items)
+
     for row in table.rows:
         for cell in row.cells:
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
@@ -421,12 +420,60 @@ def add_case_table(doc: Document, case: dict, items: List[Tuple[str, bytes]]):
                             bottom={'val':'single','sz':'6','color':'000000'},
                             left={'val':'single','sz':'6','color':'000000'},
                             right={'val':'single','sz':'6','color':'000000'})
-    doc.add_paragraph()  # spacing between test-case appendix blocks
+    doc.add_paragraph()
+
+
+def _norm_header(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").strip().lower()).strip()
+
+
+def populate_word_test_script(table, cases: List[dict]):
+    """Replace Word Test Script body rows using the Excel test-case data."""
+    if len(table.rows) == 0:
+        return
+
+    headers = [_norm_header(cell.text) for cell in table.rows[0].cells]
+    aliases = {
+        "no": {"no", "no."},
+        "features": {"features", "feature"},
+        "test_case": {"test case", "test script", "scenario"},
+        "test_type": {"test type", "jenis test", "jenis tes"},
+        "expected_result": {"expected result", "expected"},
+        "status": {"test status", "status", "pass fail not executed"},
+        "test_date": {"tanggal test", "test date", "date"},
+        "notes": {"keterangan", "notes", "remarks"},
+    }
+    field_by_col = []
+    for header in headers:
+        match = next((field for field, names in aliases.items() if header in names), None)
+        field_by_col.append(match)
+
+    # Remove existing data rows but retain the first header row and its formatting.
+    while len(table.rows) > 1:
+        table._tbl.remove(table.rows[-1]._tr)
+
+    for case in cases:
+        row = table.add_row()
+        for idx, cell in enumerate(row.cells):
+            field = field_by_col[idx] if idx < len(field_by_col) else None
+            value = case.get(field, "") if field else ""
+            cell.text = str(value or "")
+            cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            for paragraph in cell.paragraphs:
+                for run in paragraph.runs:
+                    run.font.size = Pt(8)
+
+    # Reapply header style cues and keep the table header visible across pages.
+    if table.rows:
+        set_repeat_table_header(table.rows[0])
 
 
 def generate_word(word_bytes: bytes, cases: List[dict], evidence: Dict[int, list]) -> bytes:
     doc = Document(io.BytesIO(word_bytes))
     clear_document_appendix(doc)
+    if len(doc.tables) < 2:
+        raise ValueError("Template Word harus memiliki tabel informasi dan tabel Test Script.")
+    populate_word_test_script(doc.tables[1], cases)
     for case in cases:
         add_case_table(doc, case, evidence.get(case['id'], []))
     out = io.BytesIO()
@@ -524,10 +571,10 @@ def main():
     col1, col2 = st.columns(2)
     with col1:
         st.selectbox("Perilaku evidence", ["Replace existing evidence"], disabled=True)
-        st.caption("Evidence lama pada area Capture Test akan diganti. Setiap screenshot di Excel menjadi objek gambar terpisah dengan lebar 5 cm.")
+        st.caption("Evidence lama di area Capture Test akan diganti. Screenshot Excel berjajar horizontal dan tetap berupa objek gambar terpisah.")
     with col2:
         st.selectbox("Layout evidence Word", ["2 gambar per baris · gambar individual"], disabled=True)
-        st.caption("Lebar setiap gambar: 5 cm. Jarak antar gambar/baris: 0,2 cm. Setiap gambar merupakan objek terpisah dan dapat diatur satu per satu. Nama file tidak dicetak.")
+        st.caption("Test Script Word otomatis diisi dari Excel. Evidence tampil tepat di bawah Status tanpa label/caption/nama file. Lebar gambar 5 cm; tiap gambar objek terpisah.")
 
     ready = bool(excel_file and word_file and zip_file and cases and wb and evidence is not None)
     if st.button("Generate Excel + Word", type="primary", disabled=not ready, use_container_width=True):
